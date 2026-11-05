@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/juanfont/headscale/hscontrol/types"
@@ -61,7 +62,15 @@ func DestroyUser(tx *gorm.DB, uid types.UserID) error {
 	}
 
 	if len(nodes) > 0 {
-		return ErrUserStillHasNodes
+		blocking := make([]string, len(nodes))
+		for i, node := range nodes {
+			blocking[i] = fmt.Sprintf("%d (%s)", node.ID.Uint64(), node.Hostname)
+		}
+
+		return fmt.Errorf(
+			"%w: %d node(s) must be deleted first: %s",
+			ErrUserStillHasNodes, len(nodes), strings.Join(blocking, ", "),
+		)
 	}
 
 	keys, err := ListPreAuthKeysByUser(tx, uid)
@@ -70,6 +79,12 @@ func DestroyUser(tx *gorm.DB, uid types.UserID) error {
 	}
 
 	for _, key := range keys {
+		// A tagged key belongs to its tags: deleting the user that made it
+		// only nulls the key's user.
+		if key.IsTagged() {
+			continue
+		}
+
 		err = DestroyPreAuthKey(tx, key.ID)
 		if err != nil {
 			return err
@@ -122,15 +137,7 @@ func (hsdb *HSDatabase) GetUserByID(uid types.UserID) (*types.User, error) {
 }
 
 func GetUserByID(tx *gorm.DB, uid types.UserID) (*types.User, error) {
-	user := types.User{}
-	if result := tx.First(&user, "id = ?", uid); errors.Is(
-		result.Error,
-		gorm.ErrRecordNotFound,
-	) {
-		return nil, ErrUserNotFound
-	}
-
-	return &user, nil
+	return firstUser(tx, "id = ?", uid)
 }
 
 func (hsdb *HSDatabase) GetUserByOIDCIdentifier(id string) (*types.User, error) {
@@ -140,15 +147,7 @@ func (hsdb *HSDatabase) GetUserByOIDCIdentifier(id string) (*types.User, error) 
 }
 
 func GetUserByOIDCIdentifier(tx *gorm.DB, id string) (*types.User, error) {
-	user := types.User{}
-	if result := tx.First(&user, "provider_identifier = ?", id); errors.Is(
-		result.Error,
-		gorm.ErrRecordNotFound,
-	) {
-		return nil, ErrUserNotFound
-	}
-
-	return &user, nil
+	return firstUser(tx, "provider_identifier = ?", id)
 }
 
 func (hsdb *HSDatabase) ListUsers(filter *types.User) ([]types.User, error) {
@@ -229,4 +228,19 @@ func (hsdb *HSDatabase) CreateUsersForTest(count int, namePrefix ...string) []*t
 	}
 
 	return users
+}
+
+func firstUser(tx *gorm.DB, query string, arg any) (*types.User, error) {
+	user := types.User{}
+
+	err := tx.First(&user, query, arg).Error
+	if err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrUserNotFound
+		}
+
+		return nil, err
+	}
+
+	return &user, nil
 }

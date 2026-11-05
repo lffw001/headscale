@@ -50,6 +50,7 @@ type Node struct {
 	RegisterMethod  string          `enum:"REGISTER_METHOD_UNSPECIFIED,REGISTER_METHOD_AUTH_KEY,REGISTER_METHOD_CLI,REGISTER_METHOD_OIDC" json:"registerMethod"`
 	GivenName       string          `json:"givenName"`
 	Online          bool            `json:"online"`
+	Ephemeral       bool            `json:"ephemeral"`
 	ApprovedRoutes  []string        `json:"approvedRoutes"                                                                                nullable:"false"`
 	AvailableRoutes []string        `json:"availableRoutes"                                                                               nullable:"false"`
 	SubnetRoutes    []string        `json:"subnetRoutes"                                                                                  nullable:"false"`
@@ -263,12 +264,12 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 			return nil, huma.Error404NotFound("node not found")
 		}
 
-		nodeChange, err := b.State.DeleteNode(node)
+		changes, err := b.State.DeleteNode(node)
+		b.Change(changes...)
+
 		if err != nil {
 			return nil, huma.Error500InternalServerError("deleting node", err)
 		}
-
-		b.Change(nodeChange)
 
 		return &deleteNodeOutput{}, nil
 	})
@@ -307,11 +308,11 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		switch {
 		case disableExpiry:
 			node, nodeChange, expErr := b.State.SetNodeExpiry(nodeID, nil)
+			b.Change(nodeChange)
+
 			if expErr != nil {
 				return nil, mapError("expiring node", expErr)
 			}
-
-			b.Change(nodeChange)
 
 			out := &nodeOutput{}
 			out.Body.Node = nodeFromView(node)
@@ -322,11 +323,11 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		}
 
 		node, nodeChange, err := b.State.SetNodeExpiry(nodeID, &expiry)
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, mapError("expiring node", err)
 		}
-
-		b.Change(nodeChange)
 
 		out := &nodeOutput{}
 		out.Body.Node = nodeFromView(node)
@@ -348,11 +349,11 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		}
 
 		node, nodeChange, err := b.State.RenameNode(nodeID, in.NewName)
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, mapError("renaming node", err)
 		}
-
-		b.Change(nodeChange)
 
 		out := &nodeOutput{}
 		out.Body.Node = nodeFromView(node)
@@ -394,11 +395,11 @@ func registerNodeWriteOps(api huma.API, b Backend) {
 		}
 
 		node, nodeChange, err := b.State.SetNodeTags(nodeID, in.Body.Tags)
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, huma.Error400BadRequest("setting tags", err)
 		}
-
-		b.Change(nodeChange)
 
 		out := &nodeOutput{}
 		out.Body.Node = nodeFromView(node)
@@ -429,6 +430,11 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 				return nil, huma.Error400BadRequest("parsing route", parseErr)
 			}
 
+			maskErr := util.CheckRouteMasked(prefix)
+			if maskErr != nil {
+				return nil, huma.Error400BadRequest(prefix.String() + " " + maskErr.Error())
+			}
+
 			// One exit route implies both families, else the client won't
 			// annotate the node as an exit node.
 			if prefix == tsaddr.AllIPv4() || prefix == tsaddr.AllIPv6() {
@@ -442,11 +448,11 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 		newApproved = slices.Compact(newApproved)
 
 		node, nodeChange, err := b.State.SetApprovedRoutes(nodeID, newApproved)
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, mapError("setting approved routes", err)
 		}
-
-		b.Change(nodeChange)
 
 		out := &nodeOutput{}
 		out.Body.Node = nodeFromView(node)
@@ -482,17 +488,12 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 			nil,
 			util.RegisterMethodCLI,
 		)
+		// Empty changes are ignored by the change sink.
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, mapError("registering node", err)
 		}
-
-		routeChange, err := b.State.AutoApproveRoutes(node)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("auto approving routes", err)
-		}
-
-		// Empty changes are ignored by the change sink.
-		b.Change(nodeChange, routeChange)
 
 		out := &nodeOutput{}
 		out.Body.Node = nodeFromView(node)
@@ -512,7 +513,9 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 			return nil, huma.Error400BadRequest("backfilling node IPs", errBackfillNotConfirmed)
 		}
 
-		changes, err := b.State.BackfillNodeIPs()
+		changes, cs, err := b.State.BackfillNodeIPs()
+		b.Change(cs...)
+
 		if err != nil {
 			return nil, huma.Error500InternalServerError("backfilling node IPs", err)
 		}
@@ -558,7 +561,11 @@ func registerNodeAdminOps(api huma.API, b Backend) {
 		}
 
 		authRegReq := types.NewRegisterAuthRequest(regData)
-		b.State.SetAuthCacheEntry(registrationID, authRegReq)
+
+		err = b.State.SetAuthCacheEntry(registrationID, authRegReq)
+		if err != nil {
+			return nil, mapError("starting authentication", err)
+		}
 
 		// Synthetic echo; the real node is created later via the auth path
 		// from the cached registration data.
@@ -598,6 +605,7 @@ func nodeFromView(view types.NodeView) Node {
 		RegisterMethod:  registerMethodEnum(view.RegisterMethod()),
 		GivenName:       view.GivenName(),
 		Online:          view.IsOnline().Valid() && view.IsOnline().Get(),
+		Ephemeral:       view.IsEphemeral(),
 		ApprovedRoutes:  nonNilStrings(util.PrefixesToString(view.ApprovedRoutes().AsSlice())),
 		AvailableRoutes: nonNilStrings(util.PrefixesToString(view.AnnouncedRoutes())),
 		SubnetRoutes:    []string{},
@@ -626,12 +634,12 @@ func nodeFromView(view types.NodeView) Node {
 	return n
 }
 
-// nodePreAuthKeyFromView builds the embedded NodePreAuthKey, masking the key to
-// its prefix (legacy plaintext keys are shown in full).
-func nodePreAuthKeyFromView(key types.PreAuthKeyView) *NodePreAuthKey {
+// nodePreAuthKeyFromView builds the embedded NodePreAuthKey from a node's
+// AuthKey credential, masking the secret to its identifier prefix.
+func nodePreAuthKeyFromView(key types.CredentialView) *NodePreAuthKey {
 	pak := &NodePreAuthKey{
 		ID:        formatID(key.ID()),
-		Key:       maskedPreAuthKey(key),
+		Key:       maskedPreAuthKey(key.Identifier()),
 		Reusable:  key.Reusable(),
 		Ephemeral: key.Ephemeral(),
 		Used:      key.Used(),

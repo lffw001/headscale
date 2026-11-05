@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/types/change"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"tailscale.com/net/tsaddr"
 	"tailscale.com/tailcfg"
 	"tailscale.com/types/netmap"
 )
@@ -221,36 +223,96 @@ func TestIssuesRoutes(t *testing.T) {
 		}
 	})
 
-	// When the server approves routes for a node, that node
-	// should receive a self-update reflecting the change.
-	t.Run("self_update_after_route_approval", func(t *testing.T) {
+	// The client derives ExitNodeOption from its own SelfNode.AllowedIPs,
+	// and SelfNode only changes when a MapResponse carries Node. SaaS
+	// captures show approved exit routes on the exit node's own SelfNode
+	// (routes-ea*, routes-b17/b18). Peers are the control: they must see
+	// the routes, proving the change was dispatched.
+	// https://github.com/juanfont/headscale/issues/3502
+	t.Run("exit_route_approval_reaches_self", func(t *testing.T) {
 		t.Parallel()
 
 		srv := servertest.NewServer(t)
-		user := srv.CreateUser(t, "selfup-user")
+		user := srv.CreateUser(t, "selfexit-user")
 
-		c1 := servertest.NewClient(t, srv, "selfup-node1",
+		exit := servertest.NewClient(t, srv, "selfexit-node",
 			servertest.WithUser(user))
-		servertest.NewClient(t, srv, "selfup-node2",
+		obs := servertest.NewClient(t, srv, "selfexit-obs",
 			servertest.WithUser(user))
 
-		c1.WaitForPeers(t, 1, 10*time.Second)
+		exit.WaitForPeers(t, 1, 10*time.Second)
+		advertiseRoutes(t, exit, tsaddr.ExitRoutes())
 
-		nodeID := findNodeID(t, srv, "selfup-node1")
-		route := netip.MustParsePrefix("10.77.0.0/24")
-
-		countBefore := c1.UpdateCount()
-
-		_, routeChange, err := srv.State().SetApprovedRoutes(
-			nodeID, []netip.Prefix{route})
+		_, c, err := srv.State().SetApprovedRoutes(
+			findNodeID(t, srv, "selfexit-node"), tsaddr.ExitRoutes())
 		require.NoError(t, err)
-		srv.App.Change(routeChange)
+		srv.App.Change(c)
 
-		c1.WaitForCondition(t, "self-update after route approval",
-			10*time.Second,
-			func(nm *netmap.NetworkMap) bool {
-				return c1.UpdateCount() > countBefore
-			})
+		obs.WaitForCondition(t, "peer offers exit node", 10*time.Second,
+			peerOffersExit("selfexit-node"))
+		exit.WaitForCondition(t, "self offers exit node", 10*time.Second,
+			selfOffersExit)
+	})
+
+	// Advertising an already-approved exit route goes through
+	// UpdateNodeFromMapRequest instead of SetApprovedRoutes. This is the
+	// re-advertise workaround from the issue that 0.29.4 broke.
+	t.Run("exit_route_advertised_after_approval_reaches_self", func(t *testing.T) {
+		t.Parallel()
+
+		srv := servertest.NewServer(t)
+		user := srv.CreateUser(t, "preexit-user")
+
+		exit := servertest.NewClient(t, srv, "preexit-node",
+			servertest.WithUser(user))
+		obs := servertest.NewClient(t, srv, "preexit-obs",
+			servertest.WithUser(user))
+
+		exit.WaitForPeers(t, 1, 10*time.Second)
+
+		_, c, err := srv.State().SetApprovedRoutes(
+			findNodeID(t, srv, "preexit-node"), tsaddr.ExitRoutes())
+		require.NoError(t, err)
+		srv.App.Change(c)
+
+		advertiseRoutes(t, exit, tsaddr.ExitRoutes())
+
+		obs.WaitForCondition(t, "peer offers exit node", 10*time.Second,
+			peerOffersExit("preexit-node"))
+		exit.WaitForCondition(t, "self offers exit node", 10*time.Second,
+			selfOffersExit)
+	})
+
+	// An auto-approver approves the route inside the advertising map
+	// request, a third producer of the same change.
+	t.Run("exit_route_auto_approved_on_advertise_reaches_self", func(t *testing.T) {
+		t.Parallel()
+
+		srv := servertest.NewServer(t)
+		user := srv.CreateUser(t, "advexit-user")
+
+		_, err := srv.State().SetPolicyInDB(`{
+			"acls": [{"action": "accept", "src": ["*"], "dst": ["*:*"]}],
+			"autoApprovers": {"exitNode": ["advexit-user@"]}
+		}`)
+		require.NoError(t, err)
+
+		changes, err := srv.State().ReloadPolicy()
+		require.NoError(t, err)
+		srv.App.Change(changes...)
+
+		exit := servertest.NewClient(t, srv, "advexit-node",
+			servertest.WithUser(user))
+		obs := servertest.NewClient(t, srv, "advexit-obs",
+			servertest.WithUser(user))
+
+		exit.WaitForPeers(t, 1, 10*time.Second)
+		advertiseRoutes(t, exit, tsaddr.ExitRoutes())
+
+		obs.WaitForCondition(t, "peer offers exit node", 10*time.Second,
+			peerOffersExit("advexit-node"))
+		exit.WaitForCondition(t, "self offers exit node", 10*time.Second,
+			selfOffersExit)
 	})
 
 	// [tailcfg.Hostinfo] route advertisement should be stored on server.
@@ -262,7 +324,7 @@ func TestIssuesRoutes(t *testing.T) {
 
 		c1 := servertest.NewClient(t, srv, "histore-node1",
 			servertest.WithUser(user))
-		c2 := servertest.NewClient(t, srv, "histore-node2",
+		servertest.NewClient(t, srv, "histore-node2",
 			servertest.WithUser(user))
 
 		c1.WaitForPeers(t, 1, 10*time.Second)
@@ -278,19 +340,7 @@ func TestIssuesRoutes(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		_ = c1.Direct().SendUpdate(ctx)
-
-		c2.WaitForCondition(t, "route in peer hostinfo", 10*time.Second,
-			func(nm *netmap.NetworkMap) bool {
-				for _, p := range nm.Peers {
-					hi := p.Hostinfo()
-					if hi.Valid() && hi.Hostname() == "histore-node1" {
-						return hi.RoutableIPs().Len() > 0
-					}
-				}
-
-				return false
-			})
+		require.NoError(t, c1.Direct().SendUpdate(ctx))
 
 		nodeID := findNodeID(t, srv, "histore-node1")
 		nv, ok := srv.State().GetNodeByID(nodeID)
@@ -299,6 +349,100 @@ func TestIssuesRoutes(t *testing.T) {
 		announced := nv.AnnouncedRoutes()
 		assert.Contains(t, announced, route,
 			"server should store the advertised route as announced")
+	})
+
+	// A grant steering autogroup:internet via a tagged exit node must
+	// offer the exit node to viewers whose only matching rule is the via
+	// grant. The via rule is compiled onto the via-tagged node, so only
+	// the exit node's matchers authorise the pair.
+	t.Run("via_exit_node_offered_to_members", func(t *testing.T) {
+		t.Parallel()
+
+		srv := servertest.NewServer(t)
+		adminUser := srv.CreateUser(t, "via3408-admin")
+		memberUser := srv.CreateUser(t, "via3408-member")
+
+		changed, err := srv.State().SetPolicy([]byte(`{
+			"tagOwners": {"tag:exit": ["via3408-admin@"]},
+			"autoApprovers": {"exitNode": ["tag:exit"]},
+			"groups": {"group:admins": ["via3408-admin@"]},
+			"grants": [
+				{
+					"src": ["group:admins"],
+					"dst": ["*"],
+					"ip": ["*"]
+				},
+				{
+					"src": ["autogroup:member"],
+					"dst": ["autogroup:internet"],
+					"via": ["tag:exit"],
+					"ip": ["*"]
+				}
+			]
+		}`))
+		require.NoError(t, err)
+
+		if changed {
+			changes, err := srv.State().ReloadPolicy()
+			require.NoError(t, err)
+			srv.App.Change(changes...)
+		}
+
+		adminNode := servertest.NewClient(t, srv, "via3408-admin-node",
+			servertest.WithUser(adminUser))
+		memberNode := servertest.NewClient(t, srv, "via3408-member-node",
+			servertest.WithUser(memberUser))
+		exitNode := servertest.NewClient(t, srv, "via3408-exit",
+			servertest.WithUser(adminUser),
+			servertest.WithTags("tag:exit"))
+
+		exitNode.Direct().SetHostinfo(&tailcfg.Hostinfo{
+			BackendLogID: "servertest-via3408-exit",
+			Hostname:     "via3408-exit",
+			RoutableIPs:  tsaddr.ExitRoutes(),
+		})
+
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+
+		require.NoError(t, exitNode.Direct().SendUpdate(ctx))
+
+		exitID := findNodeID(t, srv, "via3408-exit")
+		_, routeChange, err := srv.State().SetApprovedRoutes(
+			exitID, tsaddr.ExitRoutes())
+		require.NoError(t, err)
+		srv.App.Change(routeChange)
+
+		seesExitNode := func(nm *netmap.NetworkMap) bool {
+			for _, p := range nm.Peers {
+				hi := p.Hostinfo()
+				if !hi.Valid() || hi.Hostname() != "via3408-exit" {
+					continue
+				}
+
+				var v4, v6 bool
+
+				for i := range p.AllowedIPs().Len() {
+					switch p.AllowedIPs().At(i) {
+					case netip.MustParsePrefix("0.0.0.0/0"):
+						v4 = true
+					case netip.MustParsePrefix("::/0"):
+						v6 = true
+					}
+				}
+
+				return v4 && v6
+			}
+
+			return false
+		}
+
+		memberNode.WaitForCondition(t,
+			"member sees the tag:exit exit node with exit routes in AllowedIPs",
+			15*time.Second, seesExitNode)
+		adminNode.WaitForCondition(t,
+			"admin sees the tag:exit exit node with exit routes in AllowedIPs",
+			15*time.Second, seesExitNode)
 	})
 }
 
@@ -461,7 +605,7 @@ func TestIssuesServerMutations(t *testing.T) {
 
 		deleteChange, err := srv.State().DeleteNode(node2View)
 		require.NoError(t, err)
-		srv.App.Change(deleteChange)
+		srv.App.Change(deleteChange...)
 
 		c1.WaitForCondition(t, "deleted peer gone", 10*time.Second,
 			func(nm *netmap.NetworkMap) bool {
@@ -630,7 +774,7 @@ func TestIssuesGracePeriod(t *testing.T) {
 
 		h.Client(1).Disconnect(t)
 
-		h.Client(0).WaitForCondition(t, "peer offline", 20*time.Second,
+		h.Client(0).WaitForCondition(t, "peer offline", 25*time.Second,
 			func(nm *netmap.NetworkMap) bool {
 				for _, p := range nm.Peers {
 					hi := p.Hostinfo()
@@ -647,9 +791,10 @@ func TestIssuesGracePeriod(t *testing.T) {
 		elapsed := time.Since(disconnectTime)
 		t.Logf("offline status arrived after %v", elapsed)
 
-		assert.Greater(t, elapsed, 8*time.Second,
+		// SaaS tells peers after about 15 seconds.
+		assert.Greater(t, elapsed, 14*time.Second,
 			"offline status arrived too quickly -- grace period may not be working")
-		assert.Less(t, elapsed, 20*time.Second,
+		assert.Less(t, elapsed, 25*time.Second,
 			"offline status took too long -- propagation delay issue")
 	})
 
@@ -674,13 +819,13 @@ func TestIssuesGracePeriod(t *testing.T) {
 		// Ensure the ephemeral node's long-poll session is fully
 		// established on the server before disconnecting. Without
 		// this, the [TestClient.Disconnect] may cancel a [controlclient.Direct.PollNetMap] that hasn't
-		// yet reached serveLongPoll, so no grace period or ephemeral
-		// GC would ever be scheduled.
+		// yet reached serveLongPoll, so no grace period would ever
+		// start.
 		ephemeral.WaitForPeers(t, 1, 10*time.Second)
 
 		ephemeral.Disconnect(t)
 
-		// Grace period (10s) + ephemeral GC timeout (3s) + propagation.
+		// Grace period (15s) + ephemeral GC timeout (3s) + propagation.
 		// Use a generous timeout for CI environments under load.
 		regular.WaitForCondition(t, "ephemeral peer removed", 60*time.Second,
 			func(nm *netmap.NetworkMap) bool {
@@ -900,6 +1045,146 @@ func TestIssuesIdentity(t *testing.T) {
 	})
 }
 
+// TestPeerRemovedAsDelta checks a peer leaving a client's view reaches it
+// in a response it can apply as a delta. Bundled with DNSConfig or
+// SSHPolicy, the removal forces a full netmap rebuild, which never tells IPN
+// bus watchers opted out of full netmaps (the Android app since 1.100) that
+// the peer is gone, so they keep showing it.
+//
+// TODO(kradalby): with the tailscale/tailscale#15660 compat gone, removals
+// ride full rebuilds; assert they reach the netmap instead.
+func TestPeerRemovedAsDelta(t *testing.T) {
+	t.Parallel()
+
+	// MagicDNS puts DNSConfig in policy responses, making them full rebuilds.
+	setup := func(t *testing.T) (*servertest.TestServer, *servertest.TestClient, types.NodeID) {
+		t.Helper()
+
+		srv := servertest.NewServer(t, servertest.WithMagicDNS("delta.example.com"))
+		user1 := srv.CreateUser(t, "delta-user1")
+		user2 := srv.CreateUser(t, "delta-user2")
+
+		c1 := servertest.NewClient(t, srv, "delta-node1",
+			servertest.WithUser(user1), servertest.WithDeltaUpdates())
+		servertest.NewClient(t, srv, "delta-node2", servertest.WithUser(user2))
+
+		c1.WaitForPeers(t, 1, 15*time.Second)
+
+		return srv, c1, findNodeID(t, srv, "delta-node2")
+	}
+
+	assertRemovedAsDelta := func(t *testing.T, c1 *servertest.TestClient, id types.NodeID) {
+		t.Helper()
+
+		assert.EventuallyWithT(t, func(c *assert.CollectT) {
+			assert.Contains(c, c1.DeltaRemovedPeers(), id.NodeID())
+		}, 10*time.Second, 50*time.Millisecond, "peer removal never applied as a delta")
+	}
+
+	t.Run("node_deleted", func(t *testing.T) {
+		t.Parallel()
+
+		srv, c1, nodeID2 := setup(t)
+
+		node2, ok := srv.State().GetNodeByID(nodeID2)
+		require.True(t, ok)
+
+		changes, err := srv.State().DeleteNode(node2)
+		require.NoError(t, err)
+		srv.App.Change(changes...)
+
+		assertRemovedAsDelta(t, c1, nodeID2)
+	})
+
+	// The new stream's initial map is a full rebuild, so a removal missed
+	// while disconnected must still follow as a delta.
+	t.Run("deleted_while_disconnected", func(t *testing.T) {
+		t.Parallel()
+
+		srv, c1, nodeID2 := setup(t)
+
+		node2, ok := srv.State().GetNodeByID(nodeID2)
+		require.True(t, ok)
+
+		c1.Disconnect(t)
+
+		changes, err := srv.State().DeleteNode(node2)
+		require.NoError(t, err)
+		srv.App.Change(changes...)
+
+		c1.Reconnect(t)
+
+		assertRemovedAsDelta(t, c1, nodeID2)
+	})
+
+	t.Run("hidden_by_policy", func(t *testing.T) {
+		t.Parallel()
+
+		srv, c1, nodeID2 := setup(t)
+
+		changed, err := srv.State().SetPolicy([]byte(`{
+			"acls": [
+				{"action": "accept", "src": ["delta-user1@"], "dst": ["delta-user1@:*"]},
+				{"action": "accept", "src": ["delta-user2@"], "dst": ["delta-user2@:*"]}
+			]
+		}`))
+		require.NoError(t, err)
+		require.True(t, changed)
+
+		changes, err := srv.State().ReloadPolicy()
+		require.NoError(t, err)
+		srv.App.Change(changes...)
+
+		assertRemovedAsDelta(t, c1, nodeID2)
+	})
+}
+
+// TestDeletedNodeNotAnnouncedToHiddenPeers deletes a node another user's node
+// cannot see under the policy: only the deleted node's peers are told it is
+// gone.
+func TestDeletedNodeNotAnnouncedToHiddenPeers(t *testing.T) {
+	t.Parallel()
+
+	srv := servertest.NewServer(t)
+	_, err := srv.State().SetPolicy([]byte(`{
+		"acls": [
+			{"action": "accept", "src": ["alice@"], "dst": ["alice@:*"]},
+			{"action": "accept", "src": ["bob@"], "dst": ["bob@:*"]}
+		]
+	}`))
+	require.NoError(t, err)
+
+	alice := srv.CreateUser(t, "alice")
+	bob := srv.CreateUser(t, "bob")
+
+	laptop := servertest.NewClient(t, srv, "alice-laptop",
+		servertest.WithUser(alice), servertest.WithDeltaUpdates())
+	servertest.NewClient(t, srv, "alice-db", servertest.WithUser(alice))
+	other := servertest.NewClient(t, srv, "bob-node",
+		servertest.WithUser(bob), servertest.WithDeltaUpdates())
+
+	laptop.WaitForPeers(t, 1, 10*time.Second)
+	other.WaitForPeers(t, 0, 10*time.Second)
+
+	db := findNodeID(t, srv, "alice-db")
+	dbView, ok := srv.State().GetNodeByID(db)
+	require.True(t, ok)
+
+	changes, err := srv.State().DeleteNode(dbView)
+	require.NoError(t, err)
+	srv.App.Change(changes...)
+
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		assert.Contains(c, laptop.DeltaRemovedPeers(), db.NodeID())
+	}, 10*time.Second, 50*time.Millisecond, "a peer of the deleted node must be told it is gone")
+
+	// bob-node's stream got the same batch; give it time to deliver.
+	assert.Never(t, func() bool {
+		return slices.Contains(other.DeltaRemovedPeers(), db.NodeID())
+	}, 2*time.Second, 50*time.Millisecond,
+		"a node the policy hid the deleted node from must not be told of it")
+}
+
 func findNodeID(tb testing.TB, srv *servertest.TestServer, hostname string) types.NodeID {
 	tb.Helper()
 
@@ -914,4 +1199,75 @@ func findNodeID(tb testing.TB, srv *servertest.TestServer, hostname string) type
 	tb.Fatalf("node %q not found in server state", hostname)
 
 	return 0
+}
+
+// advertiseRoutes pushes routes in c's Hostinfo. The server stores the
+// announcement before it answers.
+func advertiseRoutes(tb testing.TB, c *servertest.TestClient, routes []netip.Prefix) {
+	tb.Helper()
+
+	c.Direct().SetHostinfo(&tailcfg.Hostinfo{
+		BackendLogID: "servertest-" + c.Name,
+		Hostname:     c.Name,
+		RoutableIPs:  routes,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(tb, c.Direct().SendUpdate(ctx))
+}
+
+// selfOffersExit mirrors how tailscaled computes Self.ExitNodeOption.
+func selfOffersExit(nm *netmap.NetworkMap) bool {
+	return nm.SelfNode.Valid() && tsaddr.ContainsExitRoutes(nm.SelfNode.AllowedIPs())
+}
+
+func peerOffersExit(hostname string) func(*netmap.NetworkMap) bool {
+	return func(nm *netmap.NetworkMap) bool {
+		p, ok := peerByHostname(nm, hostname)
+
+		return ok && tsaddr.ContainsExitRoutes(p.AllowedIPs())
+	}
+}
+
+func peerByHostname(nm *netmap.NetworkMap, hostname string) (tailcfg.NodeView, bool) {
+	for _, p := range nm.Peers {
+		if hi := p.Hostinfo(); hi.Valid() && hi.Hostname() == hostname {
+			return p, true
+		}
+	}
+
+	return tailcfg.NodeView{}, false
+}
+
+func TestUserProfileFollowsRename(t *testing.T) {
+	srv := servertest.NewServer(t)
+	owner := srv.CreateUser(t, "profile-original")
+	profileID := owner.TailscaleUserProfile().ID
+	peer := srv.CreateUser(t, "profile-peer")
+	ownerClient := servertest.NewClient(t, srv, "owner", servertest.WithUser(owner))
+	peerClient := servertest.NewClient(t, srv, "peer", servertest.WithUser(peer))
+	ownerClient.WaitForPeers(t, 1, 5*time.Second)
+	peerClient.WaitForPeers(t, 1, 5*time.Second)
+
+	_, c, err := srv.State().RenameUser(types.UserID(owner.ID), "profile-renamed")
+	require.NoError(t, err)
+
+	srv.App.Change(c)
+
+	for _, client := range []*servertest.TestClient{ownerClient, peerClient} {
+		client.WaitForCondition(t, "renamed user profile", 5*time.Second,
+			func(nm *netmap.NetworkMap) bool {
+				profile, ok := nm.UserProfiles[profileID]
+				return ok && profile.LoginName() == "profile-renamed"
+			})
+	}
+
+	late := servertest.NewClient(t, srv, "late", servertest.WithUser(peer))
+	late.WaitForCondition(t, "renamed user profile on join", 5*time.Second,
+		func(nm *netmap.NetworkMap) bool {
+			profile, ok := nm.UserProfiles[profileID]
+			return ok && profile.LoginName() == "profile-renamed"
+		})
 }

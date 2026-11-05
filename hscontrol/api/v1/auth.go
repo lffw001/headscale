@@ -90,16 +90,11 @@ func registerAuth(api huma.API, b Backend) {
 			nil,
 			util.RegisterMethodCLI,
 		)
+		b.Change(nodeChange)
+
 		if err != nil {
 			return nil, mapError("registering node", err)
 		}
-
-		routeChange, err := b.State.AutoApproveRoutes(node)
-		if err != nil {
-			return nil, huma.Error500InternalServerError("auto approving routes", err)
-		}
-
-		b.Change(nodeChange, routeChange)
 
 		out := &authRegisterOutput{}
 		out.Body.Node = nodeFromView(node)

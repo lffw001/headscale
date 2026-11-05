@@ -9,11 +9,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/juanfont/headscale/hscontrol/capver"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
@@ -118,6 +124,100 @@ func TestVerifyHandler_SuccessSetsJSONContentType(t *testing.T) {
 		"successful /verify response must advertise application/json")
 }
 
+// TestHandleVerifyRequest_AdmitsByNodeKey pins DERP admission to NodeKey
+// membership. The oracle is the full-list scan the handler used to run, so
+// the indexed lookup must agree with it on every row: expiry, tags and
+// ephemerality never gate admission, and a rotated-away or deleted key is
+// refused.
+func TestHandleVerifyRequest_AdmitsByNodeKey(t *testing.T) {
+	t.Parallel()
+
+	app := createTestApp(t)
+	user := app.state.CreateUserForTest("derp-admit")
+
+	owned := putTestNodeInStore(t, app, user, "owned")
+
+	tagged := app.state.CreateNodeForTest(user, "tagged")
+	tagged.Tags = []string{"tag:derp"}
+	app.state.PutNodeInStoreForTest(*tagged)
+
+	ephemeral := app.state.CreateNodeForTest(user, "ephemeral")
+	ephemeral.Ephemeral = true
+	app.state.PutNodeInStoreForTest(*ephemeral)
+
+	expired := app.state.CreateNodeForTest(user, "expired")
+	expired.Expiry = new(time.Now().Add(-time.Hour))
+	app.state.PutNodeInStoreForTest(*expired)
+
+	rotated := putTestNodeInStore(t, app, user, "rotated")
+	rotatedFrom := rotated.NodeKey
+	rotated.NodeKey = key.NewNode().Public()
+	app.state.PutNodeInStoreForTest(*rotated)
+
+	deleted := putTestNodeInStore(t, app, user, "deleted")
+	deletedView, ok := app.state.GetNodeByID(deleted.ID)
+	require.True(t, ok)
+
+	_, err := app.state.DeleteNode(deletedView)
+	require.NoError(t, err)
+
+	nv, ok := app.state.GetNodeByID(tagged.ID)
+	require.True(t, ok)
+	require.True(t, nv.IsTagged(), "test sanity: tagged row must be tagged")
+	nv, ok = app.state.GetNodeByID(ephemeral.ID)
+	require.True(t, ok)
+	require.True(t, nv.IsEphemeral(), "test sanity: ephemeral row must be ephemeral")
+	nv, ok = app.state.GetNodeByID(expired.ID)
+	require.True(t, ok)
+	require.True(t, nv.IsExpired(), "test sanity: expired row must be expired")
+
+	tests := []struct {
+		name string
+		key  key.NodePublic
+		want bool
+	}{
+		{name: "user", key: owned.NodeKey, want: true},
+		{name: "tagged", key: tagged.NodeKey, want: true},
+		{name: "ephemeral", key: ephemeral.NodeKey, want: true},
+		{name: "rotated/old", key: rotatedFrom, want: false},
+		{name: "rotated/new", key: rotated.NodeKey, want: true},
+		{name: "expired", key: expired.NodeKey, want: true},
+		{name: "deleted", key: deleted.NodeKey, want: false},
+		{name: "unknown", key: key.NewNode().Public(), want: false},
+		{name: "zero", key: key.NodePublic{}, want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			body, err := json.Marshal(tailcfg.DERPAdmitClientRequest{NodePublic: tt.key})
+			require.NoError(t, err)
+
+			req := httptest.NewRequestWithContext(
+				context.Background(),
+				http.MethodPost,
+				"/verify",
+				bytes.NewReader(body),
+			)
+
+			var out bytes.Buffer
+			require.NoError(t, app.handleVerifyRequest(req, &out))
+
+			var resp tailcfg.DERPAdmitClientResponse
+			require.NoError(t, json.Unmarshal(out.Bytes(), &resp))
+
+			oracle := app.state.ListNodes().ContainsFunc(func(n types.NodeView) bool {
+				return n.NodeKey() == tt.key
+			})
+
+			assert.Equal(t, tt.want, resp.Allow)
+			assert.Equal(t, oracle, resp.Allow,
+				"indexed admission must match the full-list membership scan")
+		})
+	}
+}
+
 // TestKeyHandler_UnsupportedCapVerDoesNotLeakKey reproduces
 // https://github.com/juanfont/headscale/issues/3380. The /key handler
 // must gate key disclosure on the same floor the Noise handshake
@@ -167,8 +267,7 @@ func TestKeyHandler_UnsupportedCapVerDoesNotLeakKey(t *testing.T) {
 // errorAsHTTPError is a small local helper that unwraps an [HTTPError]
 // from an error chain.
 func errorAsHTTPError(err error) (HTTPError, bool) {
-	var h HTTPError
-	if errors.As(err, &h) {
+	if h, ok := errors.AsType[HTTPError](err); ok {
 		return h, true
 	}
 
@@ -207,6 +306,18 @@ func TestHttpUserError(t *testing.T) {
 			wantNotContain: "login session expired",
 		},
 		{
+			name: "gone_with_user_message_renders_specific_guidance",
+			err: newHTTPUserError(
+				http.StatusGone,
+				"registration link already used or expired",
+				"This link has already been used or has expired.",
+				nil,
+			),
+			wantCode:       http.StatusGone,
+			wantContains:   "This link has already been used or has expired.",
+			wantNotContain: "registration link already used or expired",
+		},
+		{
 			name:           "bad_request_renders_generic_retry",
 			err:            NewHTTPError(http.StatusBadRequest, "state not found", nil),
 			wantCode:       http.StatusBadRequest,
@@ -243,4 +354,210 @@ func TestHttpUserError(t *testing.T) {
 			}
 		})
 	}
+}
+
+// logBuffer collects log lines; the global logger may be written from more
+// than one goroutine.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+// entries returns the logged lines whose message is msg.
+func (b *logBuffer) entries(t *testing.T, msg string) []map[string]any {
+	t.Helper()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	var out []map[string]any
+
+	for line := range strings.Lines(b.buf.String()) {
+		var entry map[string]any
+		require.NoError(t, json.Unmarshal([]byte(line), &entry), "line=%q", line)
+
+		if entry[zerolog.MessageFieldName] == msg {
+			entry["line.len"] = len(line)
+			out = append(out, entry)
+		}
+	}
+
+	return out
+}
+
+// captureLog sends the global logger to a buffer at level until the test
+// ends. It changes process-wide state, so callers must not run in parallel,
+// and must call it before starting anything that logs.
+func captureLog(t *testing.T, level zerolog.Level) *logBuffer {
+	t.Helper()
+
+	buf := &logBuffer{}
+	prevLogger, prevLevel := log.Logger, zerolog.GlobalLevel()
+
+	log.Logger = zerolog.New(buf)
+
+	zerolog.SetGlobalLevel(level)
+
+	t.Cleanup(func() {
+		log.Logger = prevLogger
+
+		zerolog.SetGlobalLevel(prevLevel)
+	})
+
+	return buf
+}
+
+// requireClipped checks that logged is original cut to the log text limit.
+func requireClipped(t *testing.T, original, logged string) {
+	t.Helper()
+
+	require.LessOrEqual(t, len(logged), logTextLimit+len("..."))
+	require.True(t, strings.HasSuffix(logged, "..."), "clipped text must say so")
+	require.True(t, strings.HasPrefix(original, strings.TrimSuffix(logged, "...")),
+		"clipped text must be a prefix of the original")
+}
+
+// TestClientTextIsClippedInLogs pins that text a client chooses is cut before
+// it reaches a log line, while the response it is sent stays as it was.
+//
+//nolint:paralleltest // captureLog swaps the global logger.
+func TestClientTextIsClippedInLogs(t *testing.T) {
+	t.Run("error detail", func(t *testing.T) {
+		buf := captureLog(t, zerolog.ErrorLevel)
+
+		version := strings.Repeat("x", 4000)
+		req := httptest.NewRequestWithContext(
+			context.Background(), http.MethodGet, "/key?v="+version, nil,
+		)
+		rec := httptest.NewRecorder()
+
+		(&Headscale{}).KeyHandler(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		_, err := parseCapabilityVersion(req)
+		herr, ok := errors.AsType[HTTPError](err)
+		require.True(t, ok)
+
+		entries := buf.entries(t, "user msg: invalid capability version")
+		require.Len(t, entries, 1)
+
+		logged, _ := entries[0][zerolog.ErrorFieldName].(string)
+		requireClipped(t, herr.Err.Error(), logged)
+	})
+
+	t.Run("unparsable node id", func(t *testing.T) {
+		buf := captureLog(t, zerolog.ErrorLevel)
+
+		nodeID := strings.Repeat("x", 4000)
+		req := httptest.NewRequestWithContext(
+			context.Background(), http.MethodGet, "/machine/ssh/action/x/to/1", nil,
+		)
+		rctx := chi.NewRouteContext()
+		rctx.URLParams.Add("src_node_id", nodeID)
+		rctx.URLParams.Add("dst_node_id", "1")
+		req = req.WithContext(context.WithValue(req.Context(), chi.RouteCtxKey, rctx))
+		rec := httptest.NewRecorder()
+
+		// A nil headscale proves the request is refused before any lookup.
+		(&noiseServer{}).SSHActionHandler(rec, req)
+		require.Equal(t, http.StatusBadRequest, rec.Code)
+
+		entries := buf.entries(t, "user msg: Invalid src_node_id")
+		require.Len(t, entries, 1)
+		assert.Less(t, entries[0]["line.len"], 1024)
+	})
+
+	t.Run("ssh local user", func(t *testing.T) {
+		buf := captureLog(t, zerolog.InfoLevel)
+
+		app := createTestApp(t)
+		user := app.state.CreateUserForTest("clip-ssh-user")
+		src := putTestNodeInStore(t, app, user, "clip-src")
+		dst := putTestNodeInStore(t, app, user, "clip-dst")
+
+		localUser := strings.Repeat("u", 4000)
+		req := newSSHActionRequest(t, src.ID, dst.ID)
+		req.URL.RawQuery = url.Values{"local_user": {localUser}}.Encode()
+		rec := httptest.NewRecorder()
+
+		(&noiseServer{headscale: app, machineKey: dst.MachineKey}).
+			SSHActionHandler(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, "body=%q", rec.Body.String())
+
+		entries := buf.entries(t, "SSH check denied: no matching check rule")
+		require.Len(t, entries, 1)
+
+		logged, _ := entries[0]["local_user"].(string)
+		requireClipped(t, localUser, logged)
+	})
+}
+
+func TestRequestLoggerClipsClientText(t *testing.T) {
+	t.Parallel()
+
+	path := "/" + strings.Repeat("p", 4096)
+	req := httptest.NewRequestWithContext(
+		context.Background(), http.MethodGet, path, nil,
+	)
+	req.Method = strings.Repeat("M", 4096)
+
+	entry, ok := (&zerologRequestLogger{}).NewLogEntry(req).(*zerologLogEntry)
+	require.True(t, ok)
+
+	requireClipped(t, req.Method, entry.method)
+	requireClipped(t, path, entry.path)
+}
+
+func TestClipForLog(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "short", in: "short", want: "short"},
+		{
+			name: "at limit",
+			in:   strings.Repeat("a", logTextLimit),
+			want: strings.Repeat("a", logTextLimit),
+		},
+		{
+			name: "over limit",
+			in:   strings.Repeat("a", logTextLimit+1),
+			want: strings.Repeat("a", logTextLimit) + "...",
+		},
+		{
+			name: "multi-byte rune across the limit",
+			in:   strings.Repeat("a", logTextLimit-1) + "é" + "z",
+			want: strings.Repeat("a", logTextLimit-1) + "...",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			assert.Equal(t, tt.want, clipForLog(tt.in))
+		})
+	}
+}
+
+func TestErrForLog(t *testing.T) {
+	t.Parallel()
+
+	require.NoError(t, errForLog(nil))
+
+	short := errTestUnexpected
+	assert.Equal(t, short, errForLog(short), "a short error is logged as is")
+
+	long := fmt.Errorf("parsing %q: %w", strings.Repeat("x", 4000), errTestUnexpected)
+	requireClipped(t, long.Error(), errForLog(long).Error())
 }

@@ -4,8 +4,12 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"hash/crc64"
 	"io"
+	"maps"
+	"math"
 	"math/rand"
 	"net/http"
 	"net/url"
@@ -16,22 +20,94 @@ import (
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/spf13/viper"
-	"gopkg.in/yaml.v3"
 	"tailscale.com/tailcfg"
 )
 
-func loadDERPMapFromPath(path string) (*tailcfg.DERPMap, error) {
-	b, err := os.ReadFile(path)
-	if err != nil {
-		return nil, err
+var (
+	errEmptyDERPMapFile = errors.New("DERP map file has no regions or homeparams")
+
+	ErrRegionIDKey    = errors.New("doesn't match its key")
+	ErrRegionNoNodes  = errors.New("must specify at least one node in DERP Region")
+	ErrRegionNullNode = errors.New("null node in DERP Region")
+	ErrNodeRegionID   = errors.New("doesn't match its region")
+)
+
+// ValidateRegion returns what is wrong with region, stored under id in a DERP
+// map. Clients look regions up by key and attribute a node's latency to its
+// RegionID, so every map must pass, whatever its source. The wording is
+// Tailscale SaaS's for a policy derpMap.
+func ValidateRegion(id tailcfg.DERPRegionID, region *tailcfg.DERPRegion) []error {
+	var errs []error
+
+	if region.RegionID != id {
+		errs = append(errs, fmt.Errorf(
+			"custom DERP Region %d has RegionID %d that %w", id, region.RegionID, ErrRegionIDKey))
 	}
 
-	var derpMap tailcfg.DERPMap
+	if len(region.Nodes) == 0 {
+		errs = append(errs, fmt.Errorf("%w %d", ErrRegionNoNodes, id))
+	}
 
-	err = yaml.Unmarshal(b, &derpMap)
+	for _, node := range region.Nodes {
+		if node == nil {
+			errs = append(errs, fmt.Errorf("%w %d", ErrRegionNullNode, id))
 
-	return &derpMap, err
+			continue
+		}
+
+		if node.RegionID != id {
+			errs = append(errs, fmt.Errorf(
+				"custom DERP Region %d has node %q with RegionID %d that %w",
+				id, node.Name, node.RegionID, ErrNodeRegionID))
+		}
+	}
+
+	return errs
+}
+
+// validateRegions runs [ValidateRegion] on every region of dm. A null region
+// only removes one, so it is not checked.
+func validateRegions(dm *tailcfg.DERPMap) error {
+	var errs []error
+
+	for _, id := range slices.Sorted(maps.Keys(dm.Regions)) {
+		if region := dm.Regions[id]; region != nil {
+			errs = append(errs, ValidateRegion(id, region)...)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// loadDERPMapFromPath reads a DERP map file in the format its extension names
+// (see [util.UnmarshalByExtStrict]). An unknown key is an error, as SaaS
+// rejects one in a policy derpMap, so a misspelt key cannot silently do
+// nothing. A map with neither regions nor HomeParams is an error too;
+// HomeParams alone is valid, to score regions from other sources. Regions
+// must pass [ValidateRegion].
+func loadDERPMapFromPath(path string) (*tailcfg.DERPMap, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("reading DERP map: %w", err)
+	}
+
+	derpMap, err := util.UnmarshalByExtStrict[tailcfg.DERPMap](path, data)
+	if err != nil {
+		return nil, fmt.Errorf("reading DERP map: %w", err)
+	}
+
+	if len(derpMap.Regions) == 0 && derpMap.HomeParams == nil {
+		return nil, fmt.Errorf("%w: %s", errEmptyDERPMapFile, path)
+	}
+
+	err = validateRegions(&derpMap)
+	if err != nil {
+		return nil, fmt.Errorf("DERP map %s: %w", path, err)
+	}
+
+	return &derpMap, nil
 }
 
 func loadDERPMapFromURL(addr url.URL) (*tailcfg.DERPMap, error) {
@@ -62,33 +138,95 @@ func loadDERPMapFromURL(addr url.URL) (*tailcfg.DERPMap, error) {
 	var derpMap tailcfg.DERPMap
 
 	err = json.Unmarshal(body, &derpMap)
+	if err != nil {
+		return nil, err
+	}
 
-	return &derpMap, err
+	err = validateRegions(&derpMap)
+	if err != nil {
+		return nil, fmt.Errorf("DERP map %s: %w", addr.String(), err)
+	}
+
+	return &derpMap, nil
 }
 
-// mergeDERPMaps naively merges a list of [tailcfg.DERPMap] values into a single
-// [tailcfg.DERPMap], it will _only_ look at the Regions, an integer.
-// If a region exists in two of the given [tailcfg.DERPMap] values, the region
-// form the _last_ [tailcfg.DERPMap] will be preserved.
+// mergeDERPMaps merges a list of [tailcfg.DERPMap] values into a single
+// [tailcfg.DERPMap], looking only at Regions and HomeParams.RegionScore.
+// If a region or score exists in two of the given [tailcfg.DERPMap] values, the
+// one from the _last_ [tailcfg.DERPMap] will be preserved. HomeParams stays nil
+// unless a source sets it.
 // An empty [tailcfg.DERPMap] list will result in a [tailcfg.DERPMap] with no regions.
 func mergeDERPMaps(derpMaps []*tailcfg.DERPMap) *tailcfg.DERPMap {
 	result := tailcfg.DERPMap{
 		OmitDefaultRegions: false,
-		Regions:            map[int]*tailcfg.DERPRegion{},
+		Regions:            map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
 	}
 
 	for _, derpMap := range derpMaps {
+		if hp := derpMap.HomeParams; hp != nil {
+			if result.HomeParams == nil {
+				result.HomeParams = &tailcfg.DERPHomeParams{
+					RegionScore: map[tailcfg.DERPRegionID]float64{},
+				}
+			}
+
+			maps.Copy(result.HomeParams.RegionScore, hp.RegionScore)
+		}
+
 		// Clone each region: copying the pointer would let a later in-place
 		// shuffle alias regions shared with the source map or a previously
 		// served map, racing concurrent readers.
 		for id, region := range derpMap.Regions {
-			if cloned := region.Clone(); cloned != nil {
-				result.Regions[id] = cloned
+			// A null region removes one an earlier map added, the documented
+			// way to drop a region from derp.urls via derp.paths.
+			if region == nil {
+				delete(result.Regions, id)
+				continue
 			}
+
+			result.Regions[id] = region.Clone()
 		}
 	}
 
+	if result.HomeParams != nil {
+		// Clients ignore non-positive scores, and NaN or Inf would fail the
+		// JSON encoding of every MapResponse.
+		maps.DeleteFunc(result.HomeParams.RegionScore, func(_ tailcfg.DERPRegionID, s float64) bool {
+			return s <= 0 || math.IsNaN(s) || math.IsInf(s, 0)
+		})
+	}
+
 	return &result
+}
+
+// ApplyPolicy returns base with a policy derpMap applied the way Tailscale
+// SaaS applies one: OmitDefaultRegions drops every base region, a null region
+// removes one, and the other regions are added. The policy's HomeParams are
+// dropped, as SaaS never sends them; base's are kept.
+func ApplyPolicy(base, pol *tailcfg.DERPMap) *tailcfg.DERPMap {
+	if base == nil || pol == nil {
+		return base
+	}
+
+	out := &tailcfg.DERPMap{
+		HomeParams: base.HomeParams,
+		Regions:    map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
+	}
+
+	if !pol.OmitDefaultRegions {
+		maps.Copy(out.Regions, base.Regions)
+	}
+
+	for id, region := range pol.Regions {
+		if region == nil {
+			delete(out.Regions, id)
+			continue
+		}
+
+		out.Regions[id] = region.Clone()
+	}
+
+	return out
 }
 
 func GetDERPMap(cfg types.DERPConfig) (*tailcfg.DERPMap, error) {
@@ -129,12 +267,17 @@ func shuffleDERPMap(dm *tailcfg.DERPMap) {
 	// Collect region IDs and sort them to ensure deterministic iteration order.
 	// Map iteration order is non-deterministic in Go, which would cause the
 	// shuffle to be non-deterministic even with a fixed seed.
-	ids := make([]int, 0, len(dm.Regions))
+	ids := make([]tailcfg.DERPRegionID, 0, len(dm.Regions))
 	for id := range dm.Regions {
 		ids = append(ids, id)
 	}
 
 	slices.Sort(ids)
+
+	// A new generator per call gives the same input the same order. Clients
+	// close their home relay when its node order changes, so a refresh that
+	// finds no change must not reorder anything.
+	rng := rand.New(rand.NewSource(derpShuffleSeed())) //nolint:gosec // weak random is fine for DERP scrambling
 
 	for _, id := range ids {
 		region := dm.Regions[id]
@@ -142,32 +285,34 @@ func shuffleDERPMap(dm *tailcfg.DERPMap) {
 			continue
 		}
 
-		derpRandom().Shuffle(len(region.Nodes), reflect.Swapper(region.Nodes))
+		rng.Shuffle(len(region.Nodes), reflect.Swapper(region.Nodes))
 	}
 }
 
 var crc64Table = crc64.MakeTable(crc64.ISO)
 
 var (
-	derpRandomInst *rand.Rand
-	derpRandomMu   sync.Mutex
+	derpSeed    int64
+	derpSeedSet bool
+	derpSeedMu  sync.Mutex
 )
 
-func derpRandom() *rand.Rand {
-	derpRandomMu.Lock()
-	defer derpRandomMu.Unlock()
+func derpShuffleSeed() int64 {
+	derpSeedMu.Lock()
+	defer derpSeedMu.Unlock()
 
-	if derpRandomInst == nil {
+	if !derpSeedSet {
 		seed := cmp.Or(viper.GetString("dns.base_domain"), time.Now().String())
-		derpRandomInst = rand.New(rand.NewSource(int64(crc64.Checksum([]byte(seed), crc64Table)))) //nolint:gosec // weak random is fine for DERP scrambling
+		derpSeed = int64(crc64.Checksum([]byte(seed), crc64Table)) //nolint:gosec // only a seed, overflow is harmless
+		derpSeedSet = true
 	}
 
-	return derpRandomInst
+	return derpSeed
 }
 
 func resetDerpRandomForTesting() {
-	derpRandomMu.Lock()
-	defer derpRandomMu.Unlock()
+	derpSeedMu.Lock()
+	defer derpSeedMu.Unlock()
 
-	derpRandomInst = nil
+	derpSeedSet = false
 }

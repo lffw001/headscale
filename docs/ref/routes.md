@@ -206,9 +206,11 @@ for how to use an exit node on different operating systems.
 
 ### Restrict the use of an exit node with a policy
 
-An exit node is offered to all nodes in a tailnet. By default, without a policy enabled, all nodes in a tailnet can
-select and use an exit node. Configure `autogroup:internet` in a policy rule to restrict who can use _any_ of the
-available exit nodes.
+By default, without a policy enabled, all nodes in a tailnet can select and use an exit node. With a policy, a node can
+use an exit node only if one of its rules allows access to the internet: `autogroup:internet`, `*` or a public IP
+address. Through the exit node, it can reach only the addresses its rules allow. Rules that allow access only to nodes
+in the tailnet or to private subnets do not offer exit nodes. Configure `autogroup:internet` in a policy rule to restrict
+who can use _any_ of the available exit nodes.
 
 ```json title="Example use of autogroup:internet"
 {
@@ -251,6 +253,9 @@ tagged with `tag:exit1` while user `bob` can only use an exit node tagged with `
 }
 ```
 
+A user who matches several `via` grants can use the exit nodes of all of them. A `via` grant does not hide exit nodes
+from a user who also has a rule that allows access to the internet without `via`. Such a user can use all exit nodes.
+
 ### Automatically approve an exit node with auto approvers
 
 The initial setup of an exit node usually requires manual approval on the control server before it can be used by a node
@@ -283,6 +288,58 @@ $ sudo tailscale up --login-server <YOUR_HEADSCALE_URL> --advertise-tags tag:exi
 Please see the [official Tailscale documentation](https://tailscale.com/docs/reference/syntax/policy-file#autoapprovers)
 for more information on auto approvers.
 
+### Automatic exit node selection
+
+A Tailscale client can be configured to select one of the available exit nodes automatically. This may be useful when
+there are multiple exit nodes available and clients should use an exit node without requiring a user to manually switch
+between them.
+
+The policy snippet below defines the tag `tag:exit` for exit nodes. Exit nodes with that tag are suggested to clients
+with the [`suggest-exit-node` node attribute](policy.md#node-attributes). Additionally, GUI clients should display the
+"Recommended" exit node selector.
+
+```json title="Automatic exit node selection"
+{
+  "tagOwners": {
+    "tag:exit": ["infra@"]
+  },
+  "nodeAttrs": [
+    {
+      // Suggest exit nodes tagged with tag:exit
+      "target": ["tag:exit"],
+      "attr": ["suggest-exit-node"]
+    },
+    {
+      // Show "recommended" exit node selector in GUIs
+      "target": ["*"],
+      "attr": ["suggest-exit-node-ui"]
+    }
+  ],
+  "grants": [
+    {
+      "src": ["..."],
+      "dst": ["autogroup:internet"],
+      "ip": ["*"]
+    }
+  ]
+}
+```
+
+The Tailscale client can suggest a viable exit node with:
+
+```console
+$ sudo tailscale exit-node suggest
+```
+
+or automatically select one by using `auto:any` as exit node identifier:
+
+```console
+$ sudo tailscale set --exit-node=auto:any
+```
+
+Please see the [official Tailscale documentation](https://tailscale.com/docs/features/exit-nodes/auto-exit-nodes) for
+more information on automatic exit node selection.
+
 ## High availability
 
 Headscale supports high availability routing. Multiple subnet routers with overlapping routes or multiple exit nodes can
@@ -292,6 +349,10 @@ availability](https://tailscale.com/docs/how-to/set-up-high-availability#subnet-
 
 This feature is enabled by default when at least two nodes advertise the same prefix. See the configuration options
 `node.routes.ha` in the [configuration file](configuration.md) for details.
+
+Of the routers that are online, healthy and not expired, the one connected to Headscale the longest serves a route. A
+router that reconnects becomes a standby, while a router that stays connected takes its routes back once it is approved,
+healthy or unexpired again. When none is available, the route stays with the router that served it last.
 
 ## Troubleshooting
 

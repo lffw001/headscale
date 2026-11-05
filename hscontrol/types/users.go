@@ -40,7 +40,7 @@ const (
 // Tagged nodes don't belong to a real user - the tag is their identity.
 // This special user ID is used when rendering tagged nodes in the Tailscale protocol.
 var TaggedDevices = User{
-	Model:       gorm.Model{ID: TaggedDevicesUserID},
+	ID:          TaggedDevicesUserID,
 	Name:        "tagged-devices",
 	DisplayName: "Tagged Devices",
 }
@@ -103,6 +103,16 @@ func (u *User) StringID() string {
 	}
 
 	return strconv.FormatUint(uint64(u.ID), 10)
+}
+
+// PolicyEqual reports whether the policy would resolve both users the same
+// way: the same row, and the same name, email, and provider identity that
+// user aliases match on.
+func (u *User) PolicyEqual(o *User) bool {
+	return u.ID == o.ID &&
+		u.Name == o.Name &&
+		u.Email == o.Email &&
+		u.ProviderIdentifier == o.ProviderIdentifier
 }
 
 // TypedID returns a pointer to the user's ID as a [UserID] type.
@@ -344,6 +354,13 @@ func (c *OIDCClaims) Identifier() string {
 	return CleanIdentifier(result)
 }
 
+// IdentifierKeepsSubject reports whether the stored key preserves the subject.
+// Refusing altered subjects avoids changing existing provider identifiers.
+func (c *OIDCClaims) IdentifierKeepsSubject() bool {
+	return c.Identifier() == CleanIdentifier(c.Iss)+"/"+
+		(&url.URL{Path: c.Sub, RawPath: c.Sub}).EscapedPath()
+}
+
 // CleanIdentifier cleans a potentially malformed identifier by removing double slashes
 // while preserving protocol specifications like http://. This function will:
 // - Trim all whitespace from the beginning and end of the identifier
@@ -422,6 +439,8 @@ func (u *User) FromClaim(claims *OIDCClaims, emailVerifiedRequired bool) {
 	} else {
 		log.Debug().Caller().Err(err).Msgf("username %s is not valid", claims.Username)
 	}
+
+	u.Email = ""
 
 	if claims.EmailVerified || !FlexibleBoolean(emailVerifiedRequired) {
 		_, err = mail.ParseAddress(claims.Email)

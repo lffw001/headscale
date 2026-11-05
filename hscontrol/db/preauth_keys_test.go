@@ -1,9 +1,9 @@
 package db
 
 import (
-	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -11,6 +11,7 @@ import (
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/crypto/bcrypt"
 	"gorm.io/gorm"
 )
 
@@ -113,6 +114,79 @@ func TestPreAuthKeyACLTags(t *testing.T) {
 	}
 }
 
+func TestDestroyPreAuthKeyKeepsReferencedEphemeralKey(t *testing.T) {
+	db, err := newSQLiteTestDB()
+	require.NoError(t, err)
+
+	user := db.CreateUserForTest("ephemeral-key-user")
+	pak, err := db.CreatePreAuthKey(user.TypedID(), true, true, nil, nil)
+	require.NoError(t, err)
+
+	node := &types.Node{
+		Hostname: "ephemeral-key-node", UserID: &user.ID, AuthKeyID: &pak.ID,
+		Ephemeral: true,
+	}
+	require.NoError(t, db.DB.Create(node).Error)
+	require.NoError(t, db.DeletePreAuthKey(pak.ID))
+
+	nodes, err := db.ListNodes()
+	require.NoError(t, err)
+	require.Len(t, nodes, 1)
+	require.True(t, nodes[0].IsEphemeral(), "reload must preserve ephemerality")
+
+	retained, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	require.NotNil(t, retained.Revoked)
+	require.Error(t, retained.Validate())
+	require.NoError(t, db.DeletePreAuthKey(pak.ID))
+	again, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	require.Equal(t, retained.Revoked, again.Revoked)
+
+	cutoff := time.Now().Add(time.Hour)
+	count, err := db.DestroyRevokedPreAuthKeysBefore(cutoff)
+	require.NoError(t, err)
+	require.Zero(t, count)
+	require.NoError(t, db.DeleteNode(node))
+	count, err = db.DestroyRevokedPreAuthKeysBefore(cutoff)
+	require.NoError(t, err)
+	require.Equal(t, 1, count)
+
+	_, err = db.GetPreAuthKeyByID(pak.ID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+
+	unused, err := db.CreatePreAuthKey(user.TypedID(), true, true, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, db.DeletePreAuthKey(unused.ID))
+	_, err = db.GetPreAuthKeyByID(unused.ID)
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+}
+
+// TestCreateTokenPreAuthKeyIsAtomic: a key a token makes is marked in the
+// transaction that creates it, so a failed mark leaves no unmarked key.
+func TestCreateTokenPreAuthKeyIsAtomic(t *testing.T) {
+	db, err := newSQLiteTestDB()
+	require.NoError(t, err)
+
+	pak, err := db.CreateTokenPreAuthKey(nil, true, false, nil, []string{"tag:ci"})
+	require.NoError(t, err)
+
+	got, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	assert.True(t, got.CreatedByToken)
+
+	require.NoError(t, db.DB.Exec(`CREATE TRIGGER refuse_mark
+		BEFORE UPDATE OF created_by_token ON credentials
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`).Error)
+
+	_, err = db.CreateTokenPreAuthKey(nil, true, false, nil, []string{"tag:ci"})
+	require.Error(t, err)
+
+	keys, err := db.ListPreAuthKeys()
+	require.NoError(t, err)
+	assert.Len(t, keys, 1, "the failed create left a key behind")
+}
+
 func TestCannotDeleteAssignedPreAuthKey(t *testing.T) {
 	db, err := newSQLiteTestDB()
 	require.NoError(t, err)
@@ -131,7 +205,8 @@ func TestCannotDeleteAssignedPreAuthKey(t *testing.T) {
 	}
 	db.DB.Save(&node)
 
-	err = db.DB.Delete(&types.PreAuthKey{ID: key.ID}).Error
+	err = db.DB.Where("kind = ? AND id = ?", types.CredentialPreAuthKey, key.ID).
+		Delete(&types.Credential{}).Error
 	require.ErrorContains(t, err, "constraint failed: FOREIGN KEY constraint failed")
 }
 
@@ -145,40 +220,24 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 		name            string
 		setupKey        func() string // Returns key string to test
 		wantFindErr     bool          // Error when finding the key
+		findErrIs       error         // Specific error expected when finding, if any
 		wantValidateErr bool          // Error when validating the key
 		validateResult  func(*testing.T, *types.PreAuthKey)
 	}{
 		{
-			name: "legacy_key_plaintext",
+			// TODO(kradalby): remove in 0.32 with legacy key formats (announced).
+			name: "unknown_unprefixed_key_rejected",
 			setupKey: func() string {
-				// Insert legacy key directly using GORM (simulate existing production key)
-				// Note: We use raw SQL to bypass GORM's handling and set prefix to empty string
-				// which simulates how legacy keys exist in production databases
-				legacyKey := "abc123def456ghi789jkl012mno345pqr678stu901vwx234yz"
-				now := time.Now()
-
-				// Use raw SQL to insert with empty prefix to avoid UNIQUE constraint
-				err := db.DB.Exec(`
-					INSERT INTO pre_auth_keys (key, user_id, reusable, ephemeral, used, created_at)
-					VALUES (?, ?, ?, ?, ?, ?)
-				`, legacyKey, user.ID, true, false, false, now).Error
-				require.NoError(t, err)
-
-				return legacyKey
+				// An unprefixed string is looked up as a migrated legacy
+				// plaintext key; one that was never stored is unknown.
+				return "abc123def456ghi789jkl012mno345pqr678stu901vwx234yz"
 			},
-			wantFindErr:     false,
+			wantFindErr:     true,
+			findErrIs:       ErrPreAuthKeyNotFound,
 			wantValidateErr: false,
-			validateResult: func(t *testing.T, pak *types.PreAuthKey) {
-				t.Helper()
-
-				assert.Equal(t, user.ID, *pak.UserID)
-				assert.NotEmpty(t, pak.Key) // Legacy keys have Key populated
-				assert.Empty(t, pak.Prefix) // Legacy keys have empty Prefix
-				assert.Nil(t, pak.Hash)     // Legacy keys have nil Hash
-			},
 		},
 		{
-			name: "new_key_bcrypt",
+			name: "new_key_sha256",
 			setupKey: func() string {
 				// Create new key via API
 				keyStr, err := db.CreatePreAuthKey(
@@ -195,10 +254,8 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 				t.Helper()
 
 				assert.Equal(t, user.ID, *pak.UserID)
-				assert.Empty(t, pak.Key)       // New keys have empty Key
-				assert.NotEmpty(t, pak.Prefix) // New keys have Prefix
-				assert.NotNil(t, pak.Hash)     // New keys have Hash
-				assert.Len(t, pak.Prefix, 12)  // Prefix is 12 chars
+				assert.Len(t, pak.Prefix, 12)
+				assert.True(t, strings.HasPrefix(string(pak.Hash), hashPrefixSHA256))
 			},
 		},
 		{
@@ -231,7 +288,7 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 			wantValidateErr: false,
 		},
 		{
-			name: "invalid_bcrypt_hash",
+			name: "wrong_secret",
 			setupKey: func() string {
 				// Create valid key
 				key, err := db.CreatePreAuthKey(
@@ -242,13 +299,15 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 
 				keyStr := key.Key
 
-				// Return key with tampered hash using fixed-length parsing
+				// Well-formed key with the right identifier but a wrong secret:
+				// must read as an unknown key (401), not a server error.
 				_, prefixAndHash, _ := strings.Cut(keyStr, "hskey-auth-")
 				prefix := prefixAndHash[:12]
 
-				return "hskey-auth-" + prefix + "-" + "wrong_hash_here_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+				return "hskey-auth-" + prefix + "-" + strings.Repeat("0", 64)
 			},
 			wantFindErr:     true,
+			findErrIs:       errSecretMismatch,
 			wantValidateErr: false,
 		},
 		{
@@ -308,43 +367,6 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 			wantFindErr:     true,
 			wantValidateErr: false,
 		},
-		{
-			name: "expired_legacy_key",
-			setupKey: func() string {
-				legacyKey := "expired_legacy_key_123456789012345678901234"
-				now := time.Now()
-				expiration := time.Now().Add(-1 * time.Hour) // Expired 1 hour ago
-
-				// Use raw SQL to avoid UNIQUE constraint on empty prefix
-				err := db.DB.Exec(`
-					INSERT INTO pre_auth_keys (key, user_id, reusable, ephemeral, used, created_at, expiration)
-					VALUES (?, ?, ?, ?, ?, ?, ?)
-				`, legacyKey, user.ID, true, false, false, now, expiration).Error
-				require.NoError(t, err)
-
-				return legacyKey
-			},
-			wantFindErr:     false,
-			wantValidateErr: true,
-		},
-		{
-			name: "used_single_use_legacy_key",
-			setupKey: func() string {
-				legacyKey := "used_legacy_key_123456789012345678901234567"
-				now := time.Now()
-
-				// Use raw SQL to avoid UNIQUE constraint on empty prefix
-				err := db.DB.Exec(`
-					INSERT INTO pre_auth_keys (key, user_id, reusable, ephemeral, used, created_at)
-					VALUES (?, ?, ?, ?, ?, ?)
-				`, legacyKey, user.ID, false, false, true, now).Error
-				require.NoError(t, err)
-
-				return legacyKey
-			},
-			wantFindErr:     false,
-			wantValidateErr: true,
-		},
 	}
 
 	for _, tt := range tests {
@@ -354,7 +376,13 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 			pak, err := db.GetPreAuthKey(keyStr)
 
 			if tt.wantFindErr {
-				assert.Error(t, err)
+				require.Error(t, err)
+
+				if tt.findErrIs != nil {
+					require.ErrorIs(t, err, tt.findErrIs)
+					require.ErrorIs(t, err, gorm.ErrRecordNotFound, "must map to 401")
+				}
+
 				return
 			}
 
@@ -376,74 +404,30 @@ func TestPreAuthKeyAuthentication(t *testing.T) {
 	}
 }
 
-func TestMultipleLegacyKeysAllowed(t *testing.T) {
+// TestPreAuthKeysHaveUniqueIdentifiers verifies that freshly created pre-auth
+// keys get distinct identifiers in the unified credentials table.
+func TestPreAuthKeysHaveUniqueIdentifiers(t *testing.T) {
 	db, err := newSQLiteTestDB()
 	require.NoError(t, err)
 
-	user, err := db.CreateUser(types.User{Name: "test-legacy"})
+	user, err := db.CreateUser(types.User{Name: "test-unique"})
 	require.NoError(t, err)
 
-	// Create multiple legacy keys by directly inserting with empty prefix
-	// This simulates the migration scenario where existing databases have multiple
-	// plaintext keys without prefix/hash fields
-	now := time.Now()
-
-	for i := range 5 {
-		legacyKey := fmt.Sprintf("legacy_key_%d_%s", i, strings.Repeat("x", 40))
-
-		err := db.DB.Exec(`
-			INSERT INTO pre_auth_keys (key, prefix, hash, user_id, reusable, ephemeral, used, created_at)
-			VALUES (?, '', NULL, ?, ?, ?, ?, ?)
-		`, legacyKey, user.ID, true, false, false, now).Error
-		require.NoError(t, err, "should allow multiple legacy keys with empty prefix")
-	}
-
-	// Verify all legacy keys can be retrieved
-	var legacyKeys []types.PreAuthKey
-
-	err = db.DB.Where("prefix = '' OR prefix IS NULL").Find(&legacyKeys).Error
-	require.NoError(t, err)
-	assert.Len(t, legacyKeys, 5, "should have created 5 legacy keys")
-
-	// Now create new bcrypt-based keys - these should have unique prefixes
 	key1, err := db.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
 	require.NoError(t, err)
-	assert.NotEmpty(t, key1.Key)
 
 	key2, err := db.CreatePreAuthKey(user.TypedID(), true, false, nil, nil)
 	require.NoError(t, err)
-	assert.NotEmpty(t, key2.Key)
 
-	// Verify the new keys have different prefixes
 	pak1, err := db.GetPreAuthKey(key1.Key)
 	require.NoError(t, err)
-	assert.NotEmpty(t, pak1.Prefix)
 
 	pak2, err := db.GetPreAuthKey(key2.Key)
 	require.NoError(t, err)
+
+	assert.NotEmpty(t, pak1.Prefix)
 	assert.NotEmpty(t, pak2.Prefix)
-
-	assert.NotEqual(t, pak1.Prefix, pak2.Prefix, "new keys should have unique prefixes")
-
-	// Verify we cannot manually insert duplicate non-empty prefixes
-	duplicatePrefix := "test_prefix1"
-	hash1 := []byte("hash1")
-	hash2 := []byte("hash2")
-
-	// First insert should succeed
-	err = db.DB.Exec(`
-		INSERT INTO pre_auth_keys (key, prefix, hash, user_id, reusable, ephemeral, used, created_at)
-		VALUES ('', ?, ?, ?, ?, ?, ?, ?)
-	`, duplicatePrefix, hash1, user.ID, true, false, false, now).Error
-	require.NoError(t, err, "first key with prefix should succeed")
-
-	// Second insert with same prefix should fail
-	err = db.DB.Exec(`
-		INSERT INTO pre_auth_keys (key, prefix, hash, user_id, reusable, ephemeral, used, created_at)
-		VALUES ('', ?, ?, ?, ?, ?, ?, ?)
-	`, duplicatePrefix, hash2, user.ID, true, false, false, now).Error
-	require.Error(t, err, "duplicate non-empty prefix should be rejected")
-	assert.Contains(t, err.Error(), "UNIQUE constraint failed", "should fail with UNIQUE constraint error")
+	assert.NotEqual(t, pak1.Prefix, pak2.Prefix, "new keys should have unique identifiers")
 }
 
 // TestUsePreAuthKeyAtomicCAS verifies that UsePreAuthKey is an atomic
@@ -499,4 +483,145 @@ func TestGetPreAuthKeyUnknownMapsToRecordNotFound(t *testing.T) {
 	require.Error(t, err)
 	require.ErrorIs(t, err, gorm.ErrRecordNotFound,
 		"unknown pre-auth key must map to record-not-found (handled as 401)")
+}
+
+// TestPreAuthKeyLazyRehashesBcrypt seeds a new-format key whose secret is stored
+// as a legacy bcrypt hash and asserts that authenticating it upgrades the stored
+// hash to SHA-256, while continuing to authenticate.
+//
+// TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
+func TestPreAuthKeyLazyRehashesBcrypt(t *testing.T) {
+	db, err := newSQLiteTestDB()
+	require.NoError(t, err)
+
+	user := db.CreateUserForTest("rehash-user")
+
+	prefix := "abcdefghijkl"
+	secret := strings.Repeat("b", 64)
+	keyStr := "hskey-auth-" + prefix + "-" + secret
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.MinCost)
+	require.NoError(t, err)
+
+	err = db.DB.Exec(
+		`INSERT INTO credentials (kind, identifier, hash, user_id, reusable, ephemeral, used, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		types.CredentialPreAuthKey, prefix, hash, user.ID, true, false, false, time.Now(),
+	).Error
+	require.NoError(t, err)
+
+	pak, err := db.GetPreAuthKey(keyStr)
+	require.NoError(t, err)
+	require.NotNil(t, pak)
+
+	reloaded, err := db.GetPreAuthKeyByID(pak.ID)
+	require.NoError(t, err)
+	assert.True(t, strings.HasPrefix(string(reloaded.Hash), hashPrefixSHA256),
+		"a bcrypt-stored key must be rehashed to SHA-256 on first auth")
+
+	// Still authenticates against the upgraded hash.
+	_, err = db.GetPreAuthKey(keyStr)
+	require.NoError(t, err)
+}
+
+// TODO(kradalby): remove in 0.32 with bcrypt/Argon2id support.
+func TestPreAuthKeyInvalidatedWhileQueuedOnLegacyLimiter(t *testing.T) {
+	tests := []struct {
+		name       string
+		invalidate func(*HSDatabase, uint64) error
+		wantErr    types.PAKError
+	}{
+		{
+			name:       "expired",
+			invalidate: (*HSDatabase).ExpirePreAuthKey,
+			wantErr:    "authkey expired",
+		},
+		{
+			name:       "revoked",
+			invalidate: (*HSDatabase).RevokePreAuthKey,
+			wantErr:    "authkey revoked",
+		},
+		{name: "deleted", invalidate: (*HSDatabase).DeletePreAuthKey},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, err := newSQLiteTestDB()
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+			user := db.CreateUserForTest("queued-user")
+			prefix := "abcdefghijkl"
+			secret := strings.Repeat("b", 64)
+
+			hash, err := bcrypt.GenerateFromPassword([]byte(secret), bcrypt.MinCost)
+			require.NoError(t, err)
+
+			cred := types.Credential{
+				Kind:       types.CredentialPreAuthKey,
+				Identifier: prefix,
+				Hash:       hash,
+				UserID:     &user.ID,
+				Reusable:   true,
+			}
+			require.NoError(t, db.DB.Create(&cred).Error)
+
+			read := make(chan struct{})
+			signalRead := sync.OnceFunc(func() { close(read) })
+
+			require.NoError(t, db.DB.Callback().Query().After("gorm:query").
+				Register("signal_credential_read", func(tx *gorm.DB) {
+					if tx.Statement.Table == "credentials" {
+						signalRead()
+					}
+				}))
+
+			for range cap(legacyHashLimiter) {
+				legacyHashLimiter <- struct{}{}
+			}
+
+			release := sync.OnceFunc(func() {
+				for range cap(legacyHashLimiter) {
+					<-legacyHashLimiter
+				}
+			})
+
+			var (
+				wg     sync.WaitGroup
+				pak    *types.PreAuthKey
+				getErr error
+			)
+
+			defer func() {
+				release()
+				wg.Wait()
+			}()
+
+			wg.Go(func() {
+				pak, getErr = db.GetPreAuthKey(authKeyPrefix + prefix + "-" + secret)
+			})
+
+			select {
+			case <-read:
+			case <-time.After(5 * time.Second):
+				t.Fatal("credential lookup did not read the row")
+			}
+
+			require.NoError(t, tt.invalidate(db, cred.ID))
+			release()
+			wg.Wait()
+
+			if tt.name == "deleted" {
+				require.ErrorIs(t, getErr, ErrPreAuthKeyNotFound)
+
+				return
+			}
+
+			require.NoError(t, getErr)
+			require.NotNil(t, pak)
+			require.NotNil(t, pak.User)
+			assert.Equal(t, user.ID, pak.User.ID)
+			require.ErrorIs(t, pak.Validate(), tt.wantErr)
+		})
+	}
 }

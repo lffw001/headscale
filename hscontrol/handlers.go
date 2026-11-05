@@ -8,28 +8,56 @@ import (
 	"io"
 	"net/http"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/juanfont/headscale/hscontrol/assets"
 	"github.com/juanfont/headscale/hscontrol/templates"
 	"github.com/juanfont/headscale/hscontrol/types"
+	"github.com/juanfont/headscale/hscontrol/util/zlog/zf"
 	"github.com/rs/zerolog/log"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/truncate"
 )
 
 const (
 	reservedResponseHeaderSize = 4
 )
 
+// logTextLimit bounds the client-chosen text copied into one log field.
+// Inside the Noise tunnel, header compression makes resending a long
+// request target nearly free for the client.
+const logTextLimit = 512
+
+// clipForLog cuts client-chosen text to [logTextLimit] for a log field.
+func clipForLog(s string) string {
+	if len(s) <= logTextLimit {
+		return s
+	}
+
+	return truncate.String(s, logTextLimit) + "..."
+}
+
+// errForLog clips an error's text for logging, as parse errors quote the
+// request. What the caller handles and the client is sent is unchanged.
+func errForLog(err error) error {
+	if err == nil || len(err.Error()) <= logTextLimit {
+		return err
+	}
+
+	return errors.New(clipForLog(err.Error())) //nolint:err113 // log-only copy
+}
+
 // httpError logs an error and sends an HTTP error response with the given.
 func httpError(w http.ResponseWriter, err error) {
 	if herr, ok := errors.AsType[HTTPError](err); ok {
 		http.Error(w, herr.Msg, herr.Code)
-		log.Error().Err(herr.Err).Int("code", herr.Code).Msgf("user msg: %s", herr.Msg)
+		log.Error().Err(errForLog(herr.Err)).Int(zf.Code, herr.Code).
+			Msgf("user msg: %s", herr.Msg)
 	} else {
 		http.Error(w, "internal server error", http.StatusInternalServerError)
-		log.Error().Err(err).Int("code", http.StatusInternalServerError).Msg("http internal server error")
+		log.Error().Err(errForLog(err)).
+			Int(zf.Code, http.StatusInternalServerError).
+			Msg("http internal server error")
 	}
 }
 
@@ -40,18 +68,25 @@ func httpError(w http.ResponseWriter, err error) {
 // an actionable message derived from the HTTP status code.
 func httpUserError(w http.ResponseWriter, err error) {
 	code := http.StatusInternalServerError
+	userMsg := ""
 
 	if herr, ok := errors.AsType[HTTPError](err); ok {
 		if herr.Code != 0 {
 			code = herr.Code
 		}
 
-		log.Error().Err(herr.Err).Int("code", code).Msgf("user msg: %s", herr.Msg)
+		userMsg = herr.UserMsg
+
+		log.Error().Err(errForLog(herr.Err)).Int(zf.Code, code).
+			Msgf("user msg: %s", herr.Msg)
 	} else {
-		log.Error().Err(err).Int("code", code).Msg("http internal server error")
+		log.Error().Err(errForLog(err)).Int(zf.Code, code).
+			Msg("http internal server error")
 	}
 
-	userMsg := userMessageForStatusCode(code)
+	if userMsg == "" {
+		userMsg = userMessageForStatusCode(code)
+	}
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(code)
@@ -83,9 +118,10 @@ func userMessageForStatusCode(code int) string {
 
 // HTTPError represents an error that is surfaced to the user via web.
 type HTTPError struct {
-	Code int    // HTTP response code to send to client; 0 means 500
-	Msg  string // Response body to send to client
-	Err  error  // Detailed error to log on the server
+	Code    int    // HTTP response code to send to client; 0 means 500
+	Msg     string // Response body to send to non-browser clients
+	Err     error  // Detailed error to log on the server
+	UserMsg string // Optional safe message for browser-facing error pages
 }
 
 func (e HTTPError) Error() string { return fmt.Sprintf("http error[%d]: %s, %s", e.Code, e.Msg, e.Err) }
@@ -94,6 +130,10 @@ func (e HTTPError) Unwrap() error { return e.Err }
 // NewHTTPError returns an HTTPError containing the given information.
 func NewHTTPError(code int, msg string, err error) HTTPError {
 	return HTTPError{Code: code, Msg: msg, Err: err}
+}
+
+func newHTTPUserError(code int, msg, userMsg string, err error) HTTPError {
+	return HTTPError{Code: code, Msg: msg, Err: err, UserMsg: userMsg}
 }
 
 var errMethodNotAllowed = NewHTTPError(http.StatusMethodNotAllowed, "method not allowed", nil)
@@ -137,19 +177,20 @@ func (h *Headscale) handleVerifyRequest(
 		return NewHTTPError(http.StatusBadRequest, "Bad Request: invalid JSON", fmt.Errorf("parsing DERP client request: %w", err))
 	}
 
-	allow := h.state.ListNodes().ContainsFunc(func(n types.NodeView) bool {
-		return n.NodeKey() == derpAdmitClientRequest.NodePublic
-	})
+	// Every DERP connect lands here, unauthenticated, so use the NodeKey
+	// index rather than scanning every node.
+	nv, ok := h.state.GetNodeByNodeKey(derpAdmitClientRequest.NodePublic)
 
 	resp := &tailcfg.DERPAdmitClientResponse{
-		Allow: allow,
+		Allow: ok && nv.Valid(),
 	}
 
 	return json.NewEncoder(writer).Encode(resp)
 }
 
-// VerifyHandler see https://github.com/tailscale/tailscale/blob/964282d34f06ecc06ce644769c66b0b31d118340/derp/derp_server.go#L1159
-// DERP use verifyClientsURL to verify whether a client is allowed to connect to the DERP server.
+// VerifyHandler answers a DERP server's client-verification POST
+// ([tailcfg.DERPAdmitClientRequest]). A client is admitted while its NodeKey
+// belongs to a registered node; expiry, tags and ephemerality do not gate it.
 func (h *Headscale) VerifyHandler(
 	writer http.ResponseWriter,
 	req *http.Request,
@@ -294,14 +335,9 @@ func NewAuthProviderWeb(serverURL string) *AuthProviderWeb {
 }
 
 // authPathURL builds an auth-flow URL of the form
-// "<serverURL>/<kind>/<id>", trimming a trailing slash from serverURL.
+// "<serverURL>/<kind>/<id>".
 func authPathURL(serverURL, kind string, authID types.AuthID) string {
-	return fmt.Sprintf(
-		"%s/%s/%s",
-		strings.TrimSuffix(serverURL, "/"),
-		kind,
-		authID.String(),
-	)
+	return fmt.Sprintf("%s/%s/%s", serverURL, kind, authID.String())
 }
 
 func (a *AuthProviderWeb) RegisterURL(authID types.AuthID) string {
@@ -341,9 +377,6 @@ func authIDFromRequest(req *http.Request) (types.AuthID, error) {
 		return "", NewHTTPError(http.StatusBadRequest, "invalid auth id", fmt.Errorf("parsing auth_id from URL: %w", err))
 	}
 
-	// We need to make sure we dont open for XSS style injections, if the parameter that
-	// is passed as a key is not parsable/validated as a NodePublic key, then fail to render
-	// the template and log an error.
 	authId, err := types.AuthIDFromString(raw)
 	if err != nil {
 		return "", NewHTTPError(http.StatusBadRequest, "invalid auth id", fmt.Errorf("parsing auth_id from URL: %w", err))

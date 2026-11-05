@@ -197,7 +197,7 @@ func TestRaceConcurrentServerMutations(t *testing.T) {
 		wg.Go(func() {
 			delChange, err := srv.State().DeleteNode(nv2)
 			if err == nil {
-				srv.App.Change(delChange)
+				srv.App.Change(delChange...)
 			}
 		})
 
@@ -310,7 +310,7 @@ func TestRaceConcurrentServerMutations(t *testing.T) {
 func TestRaceConnectDuringGracePeriod(t *testing.T) {
 	t.Parallel()
 
-	// A node disconnects, and during the 10-second grace period
+	// A node disconnects, and during the 15-second grace period
 	// a new node joins. The new node should see the disconnecting
 	// node as a peer (it hasn't been removed yet).
 	t.Run("new_node_during_grace_period", func(t *testing.T) {
@@ -494,16 +494,12 @@ func TestRaceBatcherContention(t *testing.T) {
 			srv.App.Change(c)
 		})
 
-		wg.Add(1)
-
 		var c2 *servertest.TestClient
 
-		go func() {
-			defer wg.Done()
-
+		wg.Go(func() {
 			c2 = servertest.NewClient(t, srv, "rtcon-node2",
 				servertest.WithUser(user))
-		}()
+		})
 
 		wg.Wait()
 

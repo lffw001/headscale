@@ -52,6 +52,7 @@ func TestDERPVerifyEndpoint(t *testing.T) {
 	require.NoError(t, err)
 
 	derpRegion := tailcfg.DERPRegion{
+		RegionID:   900,
 		RegionCode: "test-derpverify",
 		RegionName: "TestDerpVerify",
 		Nodes: []*tailcfg.DERPNode{
@@ -67,7 +68,7 @@ func TestDERPVerifyEndpoint(t *testing.T) {
 		},
 	}
 	derpMap := tailcfg.DERPMap{
-		Regions: map[int]*tailcfg.DERPRegion{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 			900: &derpRegion,
 		},
 	}

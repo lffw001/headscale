@@ -8,7 +8,10 @@
 // hscontrol/api/v2, so it can be tested exhaustively on its own.
 package scope
 
-import "strings"
+import (
+	"slices"
+	"strings"
+)
 
 // Scope is an OAuth capability an operation requires and a token grants. The names
 // mirror Tailscale's API scopes; a "...:read" scope is the read-only subset of its
@@ -35,6 +38,9 @@ const (
 	DevicesRoutes     Scope = "devices:routes"
 	DevicesRoutesRead Scope = "devices:routes:read"
 
+	DevicesPostureAttributes     Scope = "devices:posture_attributes"
+	DevicesPostureAttributesRead Scope = "devices:posture_attributes:read"
+
 	PolicyFile     Scope = "policy_file"
 	PolicyFileRead Scope = "policy_file:read"
 
@@ -56,10 +62,18 @@ func Known() []Scope {
 		OAuthKeys, OAuthKeysRead,
 		DevicesCore, DevicesCoreRead,
 		DevicesRoutes, DevicesRoutesRead,
+		DevicesPostureAttributes, DevicesPostureAttributesRead,
 		PolicyFile, PolicyFileRead,
 		FeatureSettings, FeatureSettingsRead,
 		Users, UsersRead,
 	}
+}
+
+// Valid reports whether s is part of the known scope vocabulary. Scopes outside
+// it never satisfy any requirement, so they are rejected at creation time
+// rather than stored as permanently inert grants.
+func (s Scope) Valid() bool {
+	return slices.Contains(Known(), s)
 }
 
 // IsRead reports whether s is a read-only scope (its name ends with ":read").

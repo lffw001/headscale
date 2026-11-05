@@ -38,8 +38,9 @@ values to your Headscale [configuration file](../configuration.md):
 
 ```yaml title="config.yaml" hl_lines="1"
 server_url: https://<SERVER_NAME>
-tls_cert_path: ""
-tls_key_path: ""
+tls:
+  cert_path: ""
+  key_path: ""
 ```
 
 Headscale logs `WRN listening without TLS but ServerURL does not start with http://` during startup. This is expected
@@ -49,7 +50,8 @@ and indicates that the reverse proxy is in charge of terminating TLS.
 
 Headscale ignores `True-Client-IP`, `X-Real-IP` and `X-Forwarded-For` headers unless the request's TCP peer matches the
 `trusted_proxies` configuration option. Set this to the CIDR(s) your reverse proxy connects from so the real client IP
-appears in access logs.
+appears in access logs and in the v2 API's `ip:publicAddress` device attribute. Without it, every node reports the
+proxy's address.
 
 ```yaml title="config.yaml"
 trusted_proxies:
@@ -92,8 +94,9 @@ metrics_listen_addr: 127.0.0.1:9090
 trusted_proxies:
   - 127.0.0.1/32
   - ::1/128
-tls_cert_path: ""
-tls_key_path: ""
+tls:
+  cert_path: ""
+  key_path: ""
 ```
 
 ### Apache

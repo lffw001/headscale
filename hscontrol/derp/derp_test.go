@@ -1,10 +1,19 @@
 package derp
 
 import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/require"
 	"tailscale.com/tailcfg"
 )
 
@@ -19,7 +28,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "single region with 4 nodes",
 			baseDomain: "test1.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					1: {
 						RegionID:   1,
 						RegionCode: "nyc",
@@ -34,7 +43,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					1: {
 						RegionID:   1,
 						RegionCode: "nyc",
@@ -53,7 +62,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "multiple regions with nodes",
 			baseDomain: "test2.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					10: {
 						RegionID:   10,
 						RegionCode: "sea",
@@ -77,7 +86,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					10: {
 						RegionID:   10,
 						RegionCode: "sea",
@@ -105,7 +114,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "large region with many nodes",
 			baseDomain: "test3.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -120,7 +129,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -139,7 +148,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "same region different base domain",
 			baseDomain: "different.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -154,7 +163,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -173,7 +182,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "same dataset with another base domain",
 			baseDomain: "another.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -188,7 +197,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -207,7 +216,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 			name:       "same dataset with yet another base domain",
 			baseDomain: "yetanother.example.com",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -222,7 +231,7 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 				},
 			},
 			expected: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					4: {
 						RegionID:   4,
 						RegionCode: "fra",
@@ -257,6 +266,39 @@ func TestShuffleDERPMapDeterministic(t *testing.T) {
 	}
 }
 
+// TestGetDERPMapKeepsOrderAcrossRefreshes: clients close their home relay when
+// its node order changes, so a refresh of the same input must keep the order.
+func TestGetDERPMapKeepsOrderAcrossRefreshes(t *testing.T) {
+	viper.Set("dns.base_domain", "stable.example.com")
+
+	defer viper.Reset()
+
+	resetDerpRandomForTesting()
+
+	source := &tailcfg.DERPMap{Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{}}
+
+	for id := range tailcfg.DERPRegionID(5) {
+		region := &tailcfg.DERPRegion{RegionID: id + 1}
+		for _, name := range []string{"a", "b", "c", "d", "e"} {
+			region.Nodes = append(region.Nodes, &tailcfg.DERPNode{Name: name, RegionID: id + 1})
+		}
+
+		source.Regions[id+1] = region
+	}
+
+	first, err := GetDERPMap(types.DERPConfig{DERPMap: source})
+	require.NoError(t, err)
+
+	for range 5 {
+		next, err := GetDERPMap(types.DERPConfig{DERPMap: source})
+		require.NoError(t, err)
+
+		if diff := cmp.Diff(first, next); diff != "" {
+			t.Fatalf("refresh changed the DERP map (-first +next):\n%s", diff)
+		}
+	}
+}
+
 func TestShuffleDERPMapEdgeCases(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -269,13 +311,13 @@ func TestShuffleDERPMapEdgeCases(t *testing.T) {
 		{
 			name: "empty derp map",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{},
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{},
 			},
 		},
 		{
 			name: "region with no nodes",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					1: {
 						RegionID:   1,
 						RegionCode: "empty",
@@ -288,7 +330,7 @@ func TestShuffleDERPMapEdgeCases(t *testing.T) {
 		{
 			name: "region with single node",
 			derpMap: &tailcfg.DERPMap{
-				Regions: map[int]*tailcfg.DERPRegion{
+				Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 					1: {
 						RegionID:   1,
 						RegionCode: "single",
@@ -314,7 +356,7 @@ func TestShuffleDERPMapWithoutBaseDomain(t *testing.T) {
 	resetDerpRandomForTesting()
 
 	derpMap := &tailcfg.DERPMap{
-		Regions: map[int]*tailcfg.DERPRegion{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
 			1: {
 				RegionID:   1,
 				RegionCode: "test",
@@ -349,4 +391,111 @@ func TestShuffleDERPMapWithoutBaseDomain(t *testing.T) {
 	if diff := cmp.Diff(originalNodes, shuffledNodes); diff != "" {
 		t.Errorf("Shuffle changed node set (-original +shuffled):\n%s", diff)
 	}
+}
+
+// TestLoadDERPMapFromPath covers each file format and the silent-empty trap:
+// keys the decoder doesn't know decode to nothing.
+func TestLoadDERPMapFromPath(t *testing.T) {
+	want := &tailcfg.DERPMap{
+		Regions: map[tailcfg.DERPRegionID]*tailcfg.DERPRegion{
+			999: {
+				RegionID:   999,
+				RegionCode: "test",
+				Nodes: []*tailcfg.DERPNode{
+					{Name: "999a", RegionID: 999, HostName: "derp.test", DERPPort: 443, InsecureForTests: true},
+				},
+			},
+		},
+		HomeParams: &tailcfg.DERPHomeParams{
+			RegionScore: map[tailcfg.DERPRegionID]float64{999: 0.5},
+		},
+	}
+
+	tailcfgJSON, err := json.Marshal(want)
+	require.NoError(t, err)
+
+	yamlMap := `regions:
+  999:
+    regionid: 999
+    regioncode: test
+    nodes:
+      - name: 999a
+        regionid: 999
+        hostname: derp.test
+        derpport: 443
+        insecurefortests: true
+homeparams:
+  regionscore:
+    999: 0.5
+`
+
+	tests := []struct {
+		name    string
+		file    string
+		content string
+		wantErr bool
+	}{
+		{name: "yaml", file: "derp.yaml", content: yamlMap},
+		{name: "yml", file: "derp.yml", content: yamlMap},
+		{
+			name:    "flow-style yaml",
+			file:    "derp.yaml",
+			content: "{regions: {999: {regionid: 999, regioncode: test, nodes: [{name: 999a, regionid: 999, hostname: derp.test, derpport: 443, insecurefortests: true}]}}, homeparams: {regionscore: {999: 0.5}}}",
+		},
+		{name: "tailcfg json", file: "derp.json", content: string(tailcfgJSON)},
+		{name: "tailcfg json with comments and trailing comma", file: "derp.json", content: "// test map\n" + strings.TrimSuffix(string(tailcfgJSON), "}") + ",}"},
+		{name: "tailcfg hujson", file: "derp.hujson", content: "// test map\n" + string(tailcfgJSON)},
+		{name: "tailcfg json with unterminated comment", file: "derp.json", content: string(tailcfgJSON) + " /*", wantErr: true},
+		{name: "json as yaml decodes to nothing", file: "derp.yaml", content: string(tailcfgJSON), wantErr: true},
+		{name: "misspelt yaml key", file: "derp.yaml", content: "homeparams: {regionscores: {999: 0.5}}", wantErr: true},
+		{name: "unknown json key", file: "derp.json", content: `{"HomeParams": {"Bogus": 1}}`, wantErr: true},
+		{name: "region id not its key", file: "derp.json", content: `{"Regions": {"999": {"RegionID": 998, "Nodes": [{"Name": "a", "RegionID": 999}]}}}`, wantErr: true},
+		{name: "node in another region", file: "derp.json", content: `{"Regions": {"999": {"RegionID": 999, "Nodes": [{"Name": "a", "RegionID": 998}]}}}`, wantErr: true},
+		{name: "region without nodes", file: "derp.json", content: `{"Regions": {"999": {"RegionID": 999}}}`, wantErr: true},
+		{name: "null node", file: "derp.json", content: `{"Regions": {"999": {"RegionID": 999, "Nodes": [null]}}}`, wantErr: true},
+		{name: "empty", file: "derp.yaml", content: "", wantErr: true},
+		{name: "no extension", file: "derp", content: yamlMap, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), tt.file)
+			require.NoError(t, os.WriteFile(path, []byte(tt.content), 0o600))
+
+			got, err := loadDERPMapFromPath(path)
+			if tt.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			if diff := cmp.Diff(want, got); diff != "" {
+				t.Errorf("loadDERPMapFromPath() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+
+	// A null region removes one and has nothing to check.
+	path := filepath.Join(t.TempDir(), "drop.json")
+	require.NoError(t, os.WriteFile(path, []byte(`{"Regions": {"1": null}}`), 0o600))
+
+	_, err = loadDERPMapFromPath(path)
+	require.NoError(t, err)
+}
+
+// TestLoadDERPMapFromURLValidates pins that a fetched map meets the region
+// rules a derp.paths file does.
+func TestLoadDERPMapFromURLValidates(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Regions": {"1": {"RegionID": 2, "Nodes": [{"Name": "a", "RegionID": 1}]}}}`))
+	}))
+	defer srv.Close()
+
+	addr, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+
+	_, err = loadDERPMapFromURL(*addr)
+	require.ErrorIs(t, err, ErrRegionIDKey)
 }
